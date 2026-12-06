@@ -378,6 +378,18 @@ namespace PhoebePet
                 var arr = root?["turns"]?.AsArray();
                 if (arr == null) { AppPaths.Log("  [chat] 历史存档格式不对，忽略"); return; }
 
+                // 恢复累计轮数。老存档没有这个字段 → 保持 0（等同于旧行为），
+                // 不会让升级上来的人突然触发一次总结。
+                int savedRounds = 0;
+                try { savedRounds = root?["rounds"]?.GetValue<int>() ?? 0; }
+                catch { savedRounds = 0; }
+                if (savedRounds > 0)
+                {
+                    _rounds = savedRounds;
+                    AppPaths.Log($"  [chat] 累计轮数已恢复: {_rounds}（下次记忆总结在第 " +
+                                 $"{(_rounds / Math.Max(1, _cfg.MemoryInterval) + 1) * Math.Max(1, _cfg.MemoryInterval)} 轮）");
+                }
+
                 var loaded = new List<ChatTurn>();
                 foreach (var n in arr)
                 {
@@ -432,6 +444,9 @@ namespace PhoebePet
                 {
                     ["savedAt"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
                     ["persona"] = Path.GetFileName(ArchivePath),   // 换人设时好判断这份存档属于谁
+                    // 轮数跟历史存在一起：两者生命周期完全一致
+                    // （清空上下文 = 重新开始数，换人设也一样）。
+                    ["rounds"] = _rounds,
                     ["turns"] = arr,
                 };
 
@@ -511,7 +526,15 @@ namespace PhoebePet
         private static readonly string[] TimeKeywords =
             { "几点了", "几点", "时间", "现在几点", "当前时间", "什么时候", "报时" };
 
-        /// <summary>本会话已完成的对话轮数（用于记忆总结间隔）。</summary>
+        /// <summary>
+        /// 累计对话轮数（用于记忆总结间隔）。
+        ///
+        /// **这个数必须能跨重启累加**。踩过的坑：它原本只是内存字段，
+        /// 每次启动归零 —— 于是「聊 9 轮 → 关程序 → 再聊 9 轮」等于聊了
+        /// 18 轮却一次都没总结，用户完全看不出为什么（实测反馈就是
+        /// 「聊了十几轮还不生成记忆」）。
+        /// 现在它随 history.json 一起落盘，重启后从上次的数继续数。
+        /// </summary>
         private int _rounds;
 
         /// <summary>上次做记忆总结时的轮数。</summary>
@@ -1186,16 +1209,37 @@ namespace PhoebePet
             var msgs = new List<ChatTurn> { new ChatTurn { Role = "user", Content = prompt } };
             var memRes = await CallApi(msgs, model, 0.3, 300, null, "memory").ConfigureAwait(false);
             string? newSummary = memRes.Content;
-            if (newSummary != null)
+
+            // 每条分支都要留痕。
+            //
+            // 踩过的坑：原来只在「有新内容」时才写日志，另外三种情况
+            // （返回 null / 返回空串 / 和已知完全一样）都是**静默**的。
+            // 结果用户看到「记忆一直是空的」却完全查不出原因 ——
+            // 分不清是没触发、调用失败、还是模型真的没提取到东西。
+            if (newSummary == null)
             {
-                newSummary = newSummary.Trim();
-                if (newSummary.Length > 0 && newSummary != current)
-                {
-                    SaveMemory(newSummary);
-                    _userMemory = newSummary;
-                    AppPaths.Log($"  [chat] 记忆已更新({model}): {newSummary.Length}字");
-                }
+                AppPaths.Log($"  [chat] 记忆总结未产出（content 为 null，finish_reason={memRes.FinishReason ?? "(无)"}）" +
+                             $"——本次跳过，{_cfg.MemoryInterval} 轮后会重试");
+                return;
             }
+
+            newSummary = newSummary.Trim();
+            if (newSummary.Length == 0)
+            {
+                AppPaths.Log($"  [chat] 记忆总结返回空内容（finish_reason={memRes.FinishReason ?? "(无)"}）" +
+                             $"——本次跳过，{_cfg.MemoryInterval} 轮后会重试");
+                return;
+            }
+
+            if (newSummary == current)
+            {
+                AppPaths.Log($"  [chat] 记忆总结完成：内容与已知一致，无需更新（{newSummary.Length}字）");
+                return;
+            }
+
+            SaveMemory(newSummary);
+            _userMemory = newSummary;
+            AppPaths.Log($"  [chat] 记忆已更新({model}): {current.Length}字 → {newSummary.Length}字");
         }
 
         /// <summary>省钱模式下用来做记忆总结的模型。</summary>

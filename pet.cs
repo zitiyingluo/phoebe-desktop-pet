@@ -388,7 +388,19 @@ private int _padW, _padH;    // 画布尺寸 = 贴图尺寸 + Margin*2
     private Point _dragCursorOrigin;
     private Point _dragWinOrigin;
     private double _lean;              // 当前倾斜（正=向右倾）
-    private long _lastMouseMoveMs;
+    private int _lastDragX;
+    private long _motionTime, _releasedAt = -1000;
+    private double _releaseLift;
+
+    private static double EaseLift(double fraction)
+    {
+        double t = Math.Clamp(fraction, 0, 1);
+        return t * t * (3 - 2 * t);
+    }
+
+    private double DragLift(long now) => _dragging && _dragPoseAt >= 0
+        ? EaseLift((now - _dragPoseAt) / 150.0)
+        : _releaseLift * (1 - EaseLift((now - _releasedAt) / 190.0));
 
     private Reaction _reaction = Reaction.None;
     private long _reactionStartMs;
@@ -405,6 +417,8 @@ private int _padW, _padH;    // 画布尺寸 = 贴图尺寸 + Margin*2
 _dir = AppPaths.Dir;
         _cfgPath = Path.Combine(_dir, "pet-config.json");
         _cfg = Config.Load(_cfgPath);
+        if (Path.GetFileNameWithoutExtension(_cfg.Art) is "菲比-趴" or "菲比-坐" or "菲比嚣张")
+            _cfg.Art = "菲比-站.png";
         _size = _cfg.Size > 0 ? _cfg.Size : PetSizeDefault;
         // 日志上限要在任何 Log() 之前生效，否则启动阶段的日志不受约束
         AppPaths.MaxLogKB = _cfg.LogMaxKB;
@@ -576,6 +590,9 @@ internal sealed class Config
         /// 找不到会回退出厂贴图并写日志，不会让菲比消失。
         /// </summary>
         public string? Art { get; set; }
+        public bool Stationary { get; set; }
+        public bool AnimatePoses { get; set; } = true;
+        public bool Stickers { get; set; } = true;
         public bool TopMost { get; set; } = true;
         public bool ClickThrough { get; set; }
         public bool ShowBubble { get; set; } = true;
@@ -1040,6 +1057,8 @@ _input.CreateControl();
                     else
                     {
                         BubbleText = reply;
+                        _sticker = ChatSticker(text) ?? ChatSticker(reply);
+                        _stickerUntil = _clock.ElapsedMilliseconds + 5000;
                         Log($"  [输入] 回复 {reply.Length} 字: {reply}");
                     }
                 }));
@@ -1479,10 +1498,14 @@ bmi.bmiHeader.biPlanes = 1;
         // 待机浮动
         double bob = Math.Sin(nowMs / (double)BobPeriodMs * Math.PI * 2) * BobAmplitude;
 
-        // 拖动倾斜：鼠标停下约 120ms 后自动回正，避免一直歪着
-        if (_dragging && nowMs - _lastMouseMoveMs > 120) _lean *= 0.72;
-        else if (!_dragging) _lean *= 0.78;
-        if (Math.Abs(_lean) < 0.2) _lean = 0;
+        long dt = Math.Clamp(nowMs - _motionTime, 1, 100);
+        _motionTime = nowMs;
+        int dragX = _dragging ? Cursor.Position.X : _lastDragX;
+        double target = _dragging && _dragPoseAt >= 0
+            ? Math.Clamp((dragX - (double)_lastDragX) * 10 / dt, -LeanMax, LeanMax) : 0;
+        _lastDragX = dragX;
+        _lean += (target - _lean) * (1 - Math.Exp(-dt / 85.0));
+        if (Math.Abs(_lean) < 0.02) _lean = 0;
 
         // 点击反应
         double scaleX = 1, scaleY = 1;
@@ -1515,11 +1538,29 @@ double cx = _padW / 2.0 + _lean;
             double cy = _topReserve + _artH / 2.0 + bob;
             double w = _sprite.Width * scaleX;
             double h = _sprite.Height * scaleY;
-            g.DrawImage(_sprite, new RectangleF(
-                (float)(cx - w / 2), (float)(cy - h / 2), (float)w, (float)h));
+            var pose = CurrentPose(nowMs);
+            if (pose != null)
+            {
+                double fit = Math.Min(w / pose.Width, h / pose.Height);
+                double ph = pose.Height * fit;
+                cy += (h - ph) / 2;
+                h = ph;
+                w = pose.Width * fit;
+            }
+            var bounds = new RectangleF((float)(cx - w / 2), (float)(cy - h / 2), (float)w, (float)h);
+            if (_runStart >= 0 && _runDirection < 0 && pose != null)
+            {
+                var state = g.Save();
+                g.TranslateTransform(bounds.Left + bounds.Right, 0);
+                g.ScaleTransform(-1, 1);
+                g.DrawImage(pose, bounds);
+                g.Restore(state);
+            }
+            else g.DrawImage(pose ?? _sprite, bounds);
 
             // 气泡画在立绘上方
             DrawBubble(g);
+            DrawSticker(g, nowMs);
         }
 
         PushFrame();
@@ -1625,6 +1666,7 @@ if (_framesRendered++ < 3 && !ok)
     /// </summary>
     private void TickSwitchProactive()
     {
+        if (_clock.ElapsedMilliseconds < _quietUntil) return;
         if (_chat == null) return;
         if (_privacyMode || !_cfg.WatchActivity) return;
         if (!_cfg.ProactiveOnSwitch) return;
@@ -1787,6 +1829,7 @@ private long _lastInputIdleMs;
     /// <summary>每帧调用：判断该不该主动开口。开销只有一次 GetLastInputInfo。</summary>
     private void TickProactive()
     {
+        if (_clock.ElapsedMilliseconds < _quietUntil) return;
         if (_chat == null) return;
 
         long idleMs = Native.IdleMilliseconds();
@@ -1958,8 +2001,10 @@ if (idleMs < prevIdle) _proactiveInIdle = 0;
             }
 
             // 再进入拖动待命状态（按住不动 3px 内就不会真的移动。
-_dragging = true;
+_dragPoseAt = -1;
+            _dragging = true;
             _dragCursorOrigin = Cursor.Position;
+            _lastDragX = _dragCursorOrigin.X;
             _dragWinOrigin = Location;
         };
 
@@ -1967,15 +2012,14 @@ _dragging = true;
         {
             if (!_dragging) return;
             var cur = Cursor.Position;
+            if (_dragPoseAt < 0)
+            {
+                if (Math.Abs(cur.X - _dragCursorOrigin.X) < 3 && Math.Abs(cur.Y - _dragCursorOrigin.Y) < 3) return;
+                _dragPoseAt = _clock.ElapsedMilliseconds;
+            }
             Location = new Point(
                 _dragWinOrigin.X + (cur.X - _dragCursorOrigin.X),
                 _dragWinOrigin.Y + (cur.Y - _dragCursorOrigin.Y));
-
-            // 倾斜量由「鼠标相对起点的水平偏移」决定：拖着走就自然歪一。
-double dx = cur.X - _dragCursorOrigin.X;
-            double target = Math.Max(-LeanMax, Math.Min(LeanMax, dx * 0.12));
-            _lean = _lean * 0.55 + target * 0.45;
-            _lastMouseMoveMs = _clock.ElapsedMilliseconds;
 
             PositionInput();   // 输入框跟着走
 };
@@ -1984,8 +2028,9 @@ double dx = cur.X - _dragCursorOrigin.X;
         {
             if (e.Button == MouseButtons.Left && _dragging)
             {
+                _releasedAt = _clock.ElapsedMilliseconds;
+                _releaseLift = DragLift(_releasedAt);
                 _dragging = false;
-                _lean = 0;
                 SavePosition();
                 PositionInput();
             }
@@ -2134,6 +2179,149 @@ RegisterInputHotkey();
     }
 
     private bool _soundMissingHinted;
+    private long _dragPoseAt = -1, _quietUntil, _stickerUntil, _nextIdleSticker;
+    private string? _sticker;
+    private readonly Dictionary<string, Bitmap?> _visuals = new();
+    private Bitmap? Visual(string relative)
+    {
+        if (_visuals.TryGetValue(relative, out var cached)) return cached;
+        Bitmap? image = null;
+        try
+        {
+            using var source = Image.FromFile(Path.Combine(_dir, relative + ".png"));
+            float ratio = Math.Min(1f, 360f / Math.Max(source.Width, source.Height));
+            image = new Bitmap(source, Math.Max(1,(int)(source.Width*ratio)), Math.Max(1,(int)(source.Height*ratio)));
+        }
+        catch (Exception ex) { Log($"素材 {relative} 无法加载：{ex.Message}"); }
+        return _visuals[relative] = image;
+    }
+
+    private enum PetAction { Look, Yawn, Hat, Book, Tea, Stretch, Wave, Butterfly, DragHat, Run }
+    private static readonly (string Label, PetAction Action)[] IdleActions = {
+        ("左右张望", PetAction.Look), ("打哈欠", PetAction.Yawn), ("扶帽整理", PetAction.Hat),
+        ("翻书", PetAction.Book), ("品茶", PetAction.Tea), ("伸懒腰", PetAction.Stretch),
+        ("招手", PetAction.Wave), ("看蝴蝶", PetAction.Butterfly)
+    };
+    private PetAction _previewAction;
+    private long _previewStart = -1700;
+
+    private Bitmap? ActionFrame(PetAction action, long elapsed) => action switch
+    {
+        PetAction.Look => Visual(elapsed < 800 ? "Poses/左看" : "Poses/右看"),
+        PetAction.Yawn => Visual(elapsed < 400 || elapsed > 1250 ? "Poses/困倦" : "Poses/哈欠"),
+        PetAction.Hat => Visual(elapsed < 280 || elapsed > 1380 ? "Art/菲比-站-闭眼" : "Poses/扶帽"),
+        PetAction.Book or PetAction.Tea or PetAction.Stretch or PetAction.Wave or PetAction.Butterfly
+            => Visual($"Poses/日常/{IdleActions[(int)action].Label}{(elapsed < 420 ? 1 : elapsed < 980 ? 2 : 3)}"),
+        PetAction.DragHat => HatDragFrame((int)(elapsed / 160 % 4)),
+
+        _ => null
+    };
+
+    private static readonly string[] RunFrames = { "跑1", "跑2", "跑3", "跑4", "踉跄", "摔倒", "起身" };
+    private long _runStart = -1, _nextRun = Random.Shared.Next(16000, 31000);
+    private int _runOrigin, _runDistance, _runDirection;
+    private bool _runPreview;
+
+    private void StartRun(long now, bool preview)
+    {
+        _runStart = now;
+        _runPreview = preview;
+        _runOrigin = Left;
+        _runDirection = Random.Shared.Next(2) == 0 ? -1 : 1;
+        var area = Screen.FromControl(this).WorkingArea;
+        int room = _runDirection > 0 ? area.Right - Right : Left - area.Left;
+        _runDistance = _cfg.Stationary ? 0 : Math.Clamp(room, 0, Math.Clamp(_size / 2, 28, 80));
+        _nextRun = now + Random.Shared.Next(35000, 65001);
+    }
+
+    private Bitmap? RunPose(long now)
+    {
+        long elapsed = now - _runStart;
+        if (elapsed >= 2800) { _runStart = -1; return null; }
+        int index = elapsed < 1500 ? (int)(elapsed / 125 % 4) : elapsed < 1730 ? 4 : elapsed < 2320 ? 5 : 6;
+        if (!_cfg.Stationary && _runDistance > 0)
+        {
+            int x = _runOrigin + _runDirection * (int)Math.Round(_runDistance * EaseLift(elapsed / 1730.0));
+            if (Left != x) Left = x;
+        }
+        return Visual("Poses/乘风短跑/" + RunFrames[index]);
+    }
+
+    private Bitmap?[]? _hatFrames;
+
+    private Bitmap? HatDragFrame(int index)
+    {
+        if (_hatFrames == null)
+        {
+            _hatFrames = new Bitmap?[4];
+            try
+            {
+                using var gif = Image.FromFile(Path.Combine(_dir, "Poses", "拖拽", "护帽.gif"));
+                for (int i = 0; i < _hatFrames.Length; i++)
+                {
+                    gif.SelectActiveFrame(FrameDimension.Time, i);
+                    _hatFrames[i] = new Bitmap(gif);
+                }
+            }
+            catch (Exception ex) { Log($"护帽动画加载失败：{ex.Message}"); }
+        }
+        return _hatFrames[index];
+    }
+
+    private Bitmap? CurrentPose(long now)
+    {
+        if (_dragging) { _previewStart = -1700; _runStart = -1; }
+        long previewTime = now - _previewStart;
+        if (previewTime >= 0 && previewTime < 1700) return ActionFrame(_previewAction, previewTime);
+        if (_runStart >= 0 && _runPreview) return RunPose(now);
+        if (_privacyMode || !_cfg.AnimatePoses ||
+            Path.GetFileNameWithoutExtension(_cfg.Art ?? "") is not ("" or "菲比-站"))
+        {
+            _runStart = -1;
+            return null;
+        }
+        if ((_dragging && _dragPoseAt >= 0) || DragLift(now) > 0) return ActionFrame(PetAction.DragHat, now - _dragPoseAt);
+        if (_dragging || HasBubble || _lastInputIdleMs < 5000) { _runStart = -1; return null; }
+        if (_runStart < 0 && now >= _nextRun && _lastInputIdleMs >= 14000) StartRun(now, false);
+        if (_runStart >= 0) return RunPose(now);
+        long idle = _lastInputIdleMs - 5000;
+        long frame = idle % 6500;
+        return frame < 1700 ? ActionFrame(IdleActions[idle / 6500 % IdleActions.Length].Action, frame) : null;
+    }
+
+    private static string? ChatSticker(string message)
+    {
+        foreach (var (words, image) in new (string,string)[] {
+            ("难过|伤心|委屈|焦虑|压力|失落|想哭","心情/抱抱"),
+            ("辛苦|好累|累死|疲惫","文字/辛苦了"),
+            ("晚安|睡觉|困了","场景/盖被"),
+            ("恭喜|成功了|太好了|好耶","文字/好耶"),
+            ("加油|考试|面试","场景/打气"),
+            ("谢谢|喜欢你|爱你","日常/爱心"),
+            ("你好|早安|早上好|在吗","日常/欢迎"),
+            ("为什么|怎么回事","心情/思考") })
+            if (words.Split('|').Any(word => message.Contains(word))) return image;
+        return null;
+    }
+
+    private void DrawSticker(Graphics g, long now)
+    {
+        if (_privacyMode || !_cfg.Stickers || !_cfg.ShowBubble || _dragging) return;
+        if (!HasBubble && _lastInputIdleMs > 30000 && now >= _nextIdleSticker && now >= _quietUntil)
+        {
+            string[] idle = { "场景/喝茶", "心情/打盹", "日常/偷看", "心情/吃饼" };
+            _sticker = idle[Random.Shared.Next(idle.Length)];
+            _stickerUntil = now + 3500;
+            _nextIdleSticker = now + 90000;
+        }
+        if (_sticker == null || now >= _stickerUntil) return;
+        var image = Visual("Stickers/" + _sticker);
+        if (image == null) return;
+        int edge = Math.Max(24, Math.Min(_artH / 2, _padW / 3));
+        float scale = (float)edge / Math.Max(image.Width, image.Height);
+        g.DrawImage(image, _padW - edge, _topReserve, image.Width * scale, image.Height * scale);
+    }
+
 
     private void StartReaction(Reaction kind)
     {
@@ -2189,7 +2377,6 @@ int x = Math.Max(wa.Left - _padW / 3, Math.Min(p.X, wa.Right - _padW * 2 / 3));
         _inputToggleItem = new ToolStripMenuItem("显示输入框  (Ctrl+Alt+I)", null, (_, _) => ToggleInput())
         { Checked = false, CheckOnClick = false };
 
-        talkMenu.DropDownItems.Add(_inputToggleItem);
         _inputOnStartItem = new ToolStripMenuItem("启动时自动打开输入框", null, (_, _) =>
         {
             if (_chatCfg == null) { BubbleText = "聊天核心未挂载"; return; }
@@ -2231,12 +2418,7 @@ int x = Math.Max(wa.Left - _padW / 3, Math.Min(p.X, wa.Right - _padW * 2 / 3));
         })
         { Checked = false };
         talkMenu.DropDownItems.Add(_saveHistoryItem);
-        talkMenu.DropDownItems.Add(new ToolStripMenuItem("重新载入人设", null, (_, _) =>
-        {
-            _chat?.LoadPersona();
-            ReloadPersonaMenu();
-            BubbleText = $"人设已重新载入：{_chat?.CharacterName}";
-        }));
+
 
         // ---------- 人设与记忆 ----------
         // 合并成一个子菜单：两者都是「菲比是谁 / 她记得什么」，
@@ -2440,8 +2622,6 @@ int x = Math.Max(wa.Left - _padW / 3, Math.Min(p.X, wa.Right - _padW * 2 / 3));
         setMenu.DropDownItems.Add(new ToolStripMenuItem("用量统计…", null, (_, _) => ShowUsage()));
         setMenu.DropDownItems.Add(new ToolStripMenuItem("打开配置文件", null, (_, _) =>
             OpenInShell(Path.Combine(AppPaths.Dir, "chat-config.json"))));
-        setMenu.DropDownItems.Add(new ToolStripMenuItem("打开人设文件夹", null, (_, _) =>
-            OpenInShell(Path.Combine(AppPaths.Dir, "Personas"))));
         setMenu.DropDownItems.Add(new ToolStripSeparator());
         setMenu.DropDownItems.Add(new ToolStripMenuItem("日志上限…", null, (_, _) => ChangeLogLimit()));
         setMenu.DropDownItems.Add(new ToolStripMenuItem("查看日志", null, (_, _) =>
@@ -2463,6 +2643,36 @@ int x = Math.Max(wa.Left - _padW / 3, Math.Min(p.X, wa.Right - _padW * 2 / 3));
         //   1) 聊天相关（说什么、记得什么、谁在说话）
         //   2) 行为相关（她会不会主动开口、会不会看你）
         //   3) 外观与设置
+        _menu.Items.Add(_inputToggleItem);
+        var previewMenu = new ToolStripMenuItem("动作预览");
+        foreach (var (label, action) in IdleActions.Concat(new[] { ("拖拽 · 护帽（GIF）", PetAction.DragHat), ("闲置 · 乘风短跑", PetAction.Run) }))
+            previewMenu.DropDownItems.Add(label, null, (_, _) => {
+                _runStart = -1;
+                if (action == PetAction.Run)
+                {
+                    _previewStart = -1700;
+                    StartRun(_clock.ElapsedMilliseconds, true);
+                    return;
+                }
+                _previewAction = action;
+                _previewStart = _clock.ElapsedMilliseconds;
+            });
+        _menu.Items.Add(previewMenu);
+        _menu.Items.Add("安静十五分钟", null, (_, _) => { _quietUntil = _clock.ElapsedMilliseconds + 900000; BubbleText = "好，一会儿再找你。"; });
+        var stationary = new ToolStripMenuItem("静止模式") { Checked = _cfg.Stationary, CheckOnClick = true };
+        stationary.CheckedChanged += (_, _) =>
+        {
+            _cfg.Stationary = stationary.Checked;
+            if (stationary.Checked) _runDistance = 0;
+            _cfg.Save(_cfgPath);
+        };
+        _menu.Items.Add(stationary);
+        var poses = new ToolStripMenuItem("自动切换姿势") { Checked = _cfg.AnimatePoses, CheckOnClick = true };
+        poses.CheckedChanged += (_, _) => { _cfg.AnimatePoses = poses.Checked; _cfg.Save(_cfgPath); };
+        lookMenu.DropDownItems.Add(poses);
+        var stickers = new ToolStripMenuItem("显示表情包") { Checked = _cfg.Stickers, CheckOnClick = true };
+        stickers.CheckedChanged += (_, _) => { _cfg.Stickers = stickers.Checked; _cfg.Save(_cfgPath); };
+        lookMenu.DropDownItems.Add(stickers);
         _menu.Items.Add(talkMenu);
         _menu.Items.Add(_personaMenu);
         _menu.Items.Add(new ToolStripSeparator());
@@ -3052,7 +3262,7 @@ int x = Math.Max(wa.Left - _padW / 3, Math.Min(p.X, wa.Right - _padW * 2 / 3));
         try
         {
             // 以主菜单为参照：它当前在哪块屏，子菜单就属于哪块屏
-            var screen = Screen.FromControl(_menu) ?? Screen.PrimaryScreen;
+            var screen = Screen.FromControl(this) ?? Screen.PrimaryScreen;
             if (screen == null) return;
             var wa = screen.WorkingArea;
 
@@ -3062,10 +3272,10 @@ int x = Math.Max(wa.Left - _padW / 3, Math.Min(p.X, wa.Right - _padW * 2 / 3));
             // 右边超出 → 翻到主菜单左侧
             if (b.Right > wa.Right)
             {
-                nx = _menu.Left - b.Width;
+                nx = (owner.Owner?.Left ?? _menu.Left) - b.Width;
                 if (nx < wa.Left) nx = Math.Max(wa.Left, wa.Right - b.Width);
             }
-            if (nx < wa.Left) nx = wa.Left;
+            if (nx < wa.Left) nx = Math.Max(wa.Left, Math.Min(owner.Owner?.Right ?? _menu.Right, wa.Right - b.Width));
 
             // 下边超出 → 上移
             if (b.Bottom > wa.Bottom) ny = Math.Max(wa.Top, wa.Bottom - b.Height);
@@ -3180,7 +3390,12 @@ int x = Math.Max(wa.Left - _padW / 3, Math.Min(p.X, wa.Right - _padW * 2 / 3));
         _personaMenu.DropDownItems.Add(new ToolStripSeparator());
         _personaMenu.DropDownItems.Add(new ToolStripMenuItem("打开人设文件夹", null, (_, _) =>
             OpenInShell(Path.Combine(AppPaths.Dir, "Personas"))));
-        _personaMenu.DropDownItems.Add(new ToolStripMenuItem("重新扫描", null, (_, _) => BuildPersonaMenuItems()));
+        _personaMenu.DropDownItems.Add(new ToolStripMenuItem("刷新人设列表并重载当前人设", null, (_, _) =>
+        {
+            _chat?.LoadPersona();
+            ReloadPersonaMenu();
+            BubbleText = $"人设已重新载入：{_chat?.CharacterName}";
+        }));
 
         // 记忆并进同一个子菜单：它和人设一样，回答的是「菲比是谁」这个问题
         _personaMenu.DropDownItems.Add(new ToolStripSeparator());
@@ -5077,6 +5292,8 @@ if (_input != null) _input.TopMost = on;
     {
         if (disposing)
         {
+            if (_hatFrames != null) foreach (var frame in _hatFrames) frame?.Dispose();
+            foreach (var image in _visuals.Values) image?.Dispose();
             _timer.Dispose();
             _menu.Dispose();
             _sprite?.Dispose();
@@ -5723,7 +5940,8 @@ var testCfg = ChatConfig.Load(Path.Combine(AppPaths.Dir, "chat-config.json"));
                       !talkItems.Any(t => t != null && t.Contains("隐藏输入框")),
                       $"({string.Join("/", talkItems)})");
                 Check("输入框开关标了热键",
-                      talkItems.Any(t => t != null && t.Contains("Ctrl+Alt+I")),
+                      form.Menu.Items.OfType<ToolStripMenuItem>().Count(m => m.Text?.Contains("Ctrl+Alt+I") == true) == 1 &&
+                      !talkItems.Any(t => t?.Contains("Ctrl+Alt+I") == true),
                       $"({string.Join("/", talkItems)})");
                 Check("有「启动时自动打开输入框」开关",
                       talkItems.Any(t => t != null && t.Contains("启动时")),
@@ -6618,6 +6836,31 @@ Say("");
                           hre.HistorySnapshot().Count(t => t.Role == "user") == 2 &&
                           hre.HistorySnapshot().Count(t => t.Role == "assistant") == 2,
                           "user/assistant 各 2 条");
+
+                    // ==== 累计轮数必须跨重启 ====
+                    //
+                    // 这条是用户反馈「聊了十几轮还不生成记忆」的真凶：
+                    // _rounds 原本只是内存字段，每次启动归零，于是
+                    // 「聊 9 轮 → 关程序 → 再聊 9 轮」= 18 轮却一次都没总结。
+                    //
+                    // 注意断言要**真的把轮数推上去再存**，否则 0 == 0
+                    // 这种断言看着通过、其实什么都没验（本项目踩过这个坑）。
+                    hcore.SetRoundCountForTest(17);
+                    hcore.SaveHistory();
+                    var roundsBack = new ChatCore(hcfg, tmp);
+                    Say($"    存盘 17 轮 → 重启读到 {roundsBack.RoundCount} 轮");
+                    Check("★ 累计轮数跨重启保留（不是每次归零）",
+                          roundsBack.RoundCount == 17,
+                          $"期望 17，得到 {roundsBack.RoundCount}");
+
+                    // 老存档没有 rounds 字段时，不能让升级上来的人
+                    // 突然触发一次总结 —— 应保持 0
+                    File.WriteAllText(Path.Combine(tmp, "history.json"),
+                        "{\"turns\":[{\"role\":\"user\",\"content\":\"旧\"}]}",
+                        new System.Text.UTF8Encoding(false));
+                    var legacy = new ChatCore(hcfg, tmp);
+                    Check("老存档（无 rounds 字段）轮数从 0 开始",
+                          legacy.RoundCount == 0, $"{legacy.RoundCount}");
 
                     // ==== 最重要的一条：清空要连文件一起删 ====
                     hre.ClearHistory();

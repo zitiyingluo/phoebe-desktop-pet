@@ -69,3 +69,6 @@ desktop.ini
 .vs/
 .vscode/
 *.swp
+
+!Art/菲比-站.png
+!Art/菲比-站-闭眼.png
